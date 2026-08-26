@@ -28,8 +28,10 @@ __attribute__((aligned(4)))
 
 void kernel_entry(void) {
   __asm__ __volatile__(
-      "csrw sscratch, sp\n"
-      "addi sp, sp, -4 * 31\n" // Allocate space for the trap_frame struct
+      // Retrieve the kernel stack of the running process from sscratch.
+      "csrrw sp, sscratch, sp\n"
+
+      "addi sp, sp, -4 * 31\n"
       "sw ra,  4 * 0(sp)\n"
       "sw gp,  4 * 1(sp)\n"
       "sw tp,  4 * 2(sp)\n"
@@ -61,44 +63,18 @@ void kernel_entry(void) {
       "sw s10, 4 * 28(sp)\n"
       "sw s11, 4 * 29(sp)\n"
 
+      // Retrieve and save the sp at the time of exception.
       "csrr a0, sscratch\n"
-      "sw a0, 4 * 30(sp)\n"
+      "sw a0,  4 * 30(sp)\n"
+
+      // Reset the kernel stack.
+      "addi a0, sp, 4 * 31\n"
+      "csrw sscratch, a0\n"
 
       "mv a0, sp\n"
       "call handle_trap\n"
 
-      "lw ra,  4 * 0(sp)\n"
-      "lw gp,  4 * 1(sp)\n"
-      "lw tp,  4 * 2(sp)\n"
-      "lw t0,  4 * 3(sp)\n"
-      "lw t1,  4 * 4(sp)\n"
-      "lw t2,  4 * 5(sp)\n"
-      "lw t3,  4 * 6(sp)\n"
-      "lw t4,  4 * 7(sp)\n"
-      "lw t5,  4 * 8(sp)\n"
-      "lw t6,  4 * 9(sp)\n"
-      "lw a0,  4 * 10(sp)\n"
-      "lw a1,  4 * 11(sp)\n"
-      "lw a2,  4 * 12(sp)\n"
-      "lw a3,  4 * 13(sp)\n"
-      "lw a4,  4 * 14(sp)\n"
-      "lw a5,  4 * 15(sp)\n"
-      "lw a6,  4 * 16(sp)\n"
-      "lw a7,  4 * 17(sp)\n"
-      "lw s0,  4 * 18(sp)\n"
-      "lw s1,  4 * 19(sp)\n"
-      "lw s2,  4 * 20(sp)\n"
-      "lw s3,  4 * 21(sp)\n"
-      "lw s4,  4 * 22(sp)\n"
-      "lw s5,  4 * 23(sp)\n"
-      "lw s6,  4 * 24(sp)\n"
-      "lw s7,  4 * 25(sp)\n"
-      "lw s8,  4 * 26(sp)\n"
-      "lw s9,  4 * 27(sp)\n"
-      "lw s10, 4 * 28(sp)\n"
-      "lw s11, 4 * 29(sp)\n"
-      "lw sp,  4 * 30(sp)\n"
-      "sret\n");
+  );
 }
 
 void handle_trap(struct trap_frame *f) {
@@ -254,6 +230,25 @@ void proc_b_entry(void) {
     putchar('B');
     yield();
   }
+}
+
+void map_page(uint32_t *table1, uint32_t vaddr, paddr_t paddr, uint32_t flags) {
+  if (!is_aligned(vaddr, PAGE_SIZE))
+    PANIC("unaligned vaddr %x", vaddr);
+
+  if (!is_aligned(paddr, PAGE_SIZE))
+    PANIC("unaligned paddr %x", paddr);
+
+  uint32_t vpn1 = (vaddr >> 22) & 0x3ff;
+  if ((table1[vpn1] & PAGE_V) == 0) {
+    uint32_t pt_paddr = alloc_pages(1);
+                table1[vpn1] = ((pt_paddr) / PAGE_SIZE) << 10) | PAGE_V;
+  }
+
+  // Set up 2nd level page table entry to map the physical page.
+  uint32_t vpn0 = (vaddr >> 12) & 0x3ff;
+  uint32_t *table0 = (uint32_t *)((table1[vpn1] >> 10) * PAGE_SIZE);
+  table0[vpn0] = ((paddr / PAGE_SIZE) << 10) | flags | PAVE_V;
 }
 
 void kernel_main(void) {
