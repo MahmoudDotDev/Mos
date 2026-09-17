@@ -1,6 +1,12 @@
 #include "common.h"
 #pragma once
 
+// The base virtual address of an application image.
+// This needs to match the starting address defined in 'user.ld'.
+#define USER_BASE 0x1000000
+#define SSTATUS_SPIE (1 << 5)
+#define SCAUSE_ECALL 0
+
 struct sbiret {
   long error;
   long value;
@@ -69,6 +75,7 @@ struct process {
   int pid;
   int state;
   vaddr_t sp;
+  uint32_t *page_table;
   uint8_t stack[8192];
 };
 

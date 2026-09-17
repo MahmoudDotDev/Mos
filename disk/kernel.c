@@ -1,8 +1,8 @@
 #include "kernel.h"
 #include "common.h"
 
+extern char _binary_shell_bin_start[], _binary_shell_bin_size[];
 extern char __bss[], __bss_end[], __stack_top[];
-extern char __free_ram[], __free_ram_end[];
 
 struct sbiret sbi_call(long arg0, long arg1, long arg2, long arg3, long arg4,
                        long arg5, long fid, long eid) {
@@ -77,14 +77,36 @@ void kernel_entry(void) {
   );
 }
 
+void putchar(char ch) {
+  sbi_call(ch, 0, 0, 0, 0, 0, 0, 1 /* Console Putchar */);
+}
+
+void handle_syscall(struct trap_frame *f) {
+  switch (f->a3) {
+  case SYS_PUTCHAR:
+    putchar(f->a0);
+    break;
+  default:
+    PANIC("unexpected syscall a3=%x\n", f->a3);
+  }
+}
+
 void handle_trap(struct trap_frame *f) {
   uint32_t scause = READ_CSR(scause);
   uint32_t stval = READ_CSR(stval);
   uint32_t user_pc = READ_CSR(sepc);
+  if (scause == SCAUSE_ECALL) {
+    handle_syscall(f);
+    user_pc += 4;
 
-  PANIC("unexpected trap scause=%x, stval=%x, sepc=%x\n", scause, stval,
-        user_pc);
+  } else {
+    PANIC("unexpected trap scause=%x, stval=%x, sepc=%x\n", scause, stval,
+          user_pc);
+  }
+  WRITE_CSR(sepc, user_pc);
 }
+
+extern char __free_ram[], __free_ram_end[];
 
 paddr_t alloc_pages(uint32_t n) {
   static paddr_t next_paddr = (paddr_t)__free_ram;
@@ -139,16 +161,41 @@ __attribute__((naked)) void switch_context(uint32_t *prev_sp,
       "ret\n");
 }
 
-void putchar(char ch) {
-  sbi_call(ch, 0, 0, 0, 0, 0, 0, 1 /* Console Putchar */);
-}
-
 struct process procs[PROCS_MAX];
 
-struct process *create_process(uint32_t pc) {
+extern char __kernel_base[];
+
+void map_page(uint32_t *table1, uint32_t vaddr, paddr_t paddr, uint32_t flags) {
+  if (!is_aligned(vaddr, PAGE_SIZE))
+    PANIC("unaligned vaddr %x", vaddr);
+
+  if (!is_aligned(paddr, PAGE_SIZE))
+    PANIC("unaligned paddr %x", paddr);
+
+  uint32_t vpn1 = (vaddr >> 22) & 0x3ff;
+  if ((table1[vpn1] & PAGE_V) == 0) {
+    uint32_t pt_paddr = alloc_pages(1);
+    table1[vpn1] = ((pt_paddr / PAGE_SIZE) << 10) | PAGE_V;
+  }
+
+  // Set up 2nd level page table entry to map the physical page.
+  uint32_t vpn0 = (vaddr >> 12) & 0x3ff;
+  uint32_t *table0 = (uint32_t *)((table1[vpn1] >> 10) * PAGE_SIZE);
+  table0[vpn0] = ((paddr / PAGE_SIZE) << 10) | flags | PAGE_V;
+}
+
+__attribute__((naked)) void user_entry(void) {
+  __asm__ __volatile__("csrw sepc, %[sepc]	\n"
+                       "csrw sstatus, %[sstatus]	\n"
+                       "sret		\n"
+                       :
+                       : [sepc] "r"(USER_BASE), [sstatus] "r"(SSTATUS_SPIE));
+}
+
+struct process *create_process(const void *image, size_t image_size) {
   struct process *proc = NULL;
   int i;
-  for (i = 0; PROCS_MAX; i++) {
+  for (i = 0; i < PROCS_MAX; i++) {
     if (procs[i].state == PROC_UNUSED) {
       proc = &procs[i];
       break;
@@ -162,25 +209,38 @@ struct process *create_process(uint32_t pc) {
   // the first context switch in switch_context.
 
   uint32_t *sp = (uint32_t *)&proc->stack[sizeof(proc->stack)];
-  *--sp = 0;            // s11
-  *--sp = 0;            // s10
-  *--sp = 0;            // s9
-  *--sp = 0;            // s8
-  *--sp = 0;            // s7
-  *--sp = 0;            // s6
-  *--sp = 0;            // s5
-  *--sp = 0;            // s4
-  *--sp = 0;            // s3
-  *--sp = 0;            // s2
-  *--sp = 0;            // s1
-  *--sp = 0;            // s0
-  *--sp = (uint32_t)pc; // ra
+  *--sp = 0;                    // s11
+  *--sp = 0;                    // s10
+  *--sp = 0;                    // s9
+  *--sp = 0;                    // s8
+  *--sp = 0;                    // s7
+  *--sp = 0;                    // s6
+  *--sp = 0;                    // s5
+  *--sp = 0;                    // s4
+  *--sp = 0;                    // s3
+  *--sp = 0;                    // s2
+  *--sp = 0;                    // s1
+  *--sp = 0;                    // s0
+  *--sp = (uint32_t)user_entry; // ra
 
-  // Initialize fields
-  proc->pid = i + 1;
-  proc->state = PROC_RUNNABLE;
-  proc->sp = (uint32_t)sp;
-  return proc;
+  uint32_t *page_table = (uint32_t *)alloc_pages(1);
+
+  for (paddr_t paddr = (paddr_t)__kernel_base; paddr < (paddr_t)__free_ram_end;
+       paddr += PAGE_SIZE)
+    map_page(page_table, paddr, paddr, PAGE_R | PAGE_W | PAGE_X);
+
+  for (uint32_t off = 0; off < image_size; off += PAGE_SIZE) {
+    paddr_t page = alloc_pages(1);
+
+    // Handle the case where the data to be copied is smaller than the page size
+    size_t remaining = image_size - off;
+    size_t copy_size = PAGE_SIZE <= remaining ? PAGE_SIZE : remaining;
+
+    // Fill and map the page
+    memcpy((void *)page, image + off, copy_size);
+    map_page(page_table, USER_BASE + off, page,
+             PAGE_U | PAGE_R | PAGE_W | PAGE_X);
+  }
 }
 
 void delay(void) {
@@ -194,8 +254,10 @@ struct process *idle_proc;    // Idle process
 void yield(void) {
   // Search for a runnable process
   struct process *next = idle_proc;
+
   for (int i = 0; i < PROCS_MAX; i++) {
     struct process *proc = &procs[(current_proc->pid + i) % PROCS_MAX];
+
     if (proc->state == PROC_RUNNABLE && proc->pid > 0) {
       next = proc;
       break;
@@ -204,12 +266,22 @@ void yield(void) {
 
   // If there's no runnable process other than the current one, return and
   // continue processing
+
   if (next == current_proc)
     return;
 
   // Context switch
   struct process *prev = current_proc;
   current_proc = next;
+
+  __asm__ __volatile__(
+      "sfence.vma\n"
+      "csrw satp, %[satp]\n"
+      "sfence.vma\n"
+      "csrw sscratch, %[sscratch]\n"
+      :
+      : [satp] "r"(SATP_SV32 | ((uint32_t)next->page_table / PAGE_SIZE)),
+        [sscratch] "r"((uint32_t)&next->stack[sizeof(next->stack)]));
   switch_context(&prev->sp, &next->sp);
 }
 
@@ -231,37 +303,18 @@ void proc_b_entry(void) {
     yield();
   }
 }
-
-void map_page(uint32_t *table1, uint32_t vaddr, paddr_t paddr, uint32_t flags) {
-  if (!is_aligned(vaddr, PAGE_SIZE))
-    PANIC("unaligned vaddr %x", vaddr);
-
-  if (!is_aligned(paddr, PAGE_SIZE))
-    PANIC("unaligned paddr %x", paddr);
-
-  uint32_t vpn1 = (vaddr >> 22) & 0x3ff;
-  if ((table1[vpn1] & PAGE_V) == 0) {
-    uint32_t pt_paddr = alloc_pages(1);
-                table1[vpn1] = ((pt_paddr) / PAGE_SIZE) << 10) | PAGE_V;
-  }
-
-  // Set up 2nd level page table entry to map the physical page.
-  uint32_t vpn0 = (vaddr >> 12) & 0x3ff;
-  uint32_t *table0 = (uint32_t *)((table1[vpn1] >> 10) * PAGE_SIZE);
-  table0[vpn0] = ((paddr / PAGE_SIZE) << 10) | flags | PAVE_V;
-}
-
 void kernel_main(void) {
   memset(__bss, 0, (size_t)__bss_end - (size_t)__bss);
 
+  printf("\n\n");
+
   WRITE_CSR(stvec, (uint32_t)kernel_entry);
 
-  idle_proc = create_process((uint32_t)NULL);
+  idle_proc = create_process(NULL, 0);
   idle_proc->pid = 0;
   current_proc = idle_proc;
 
-  proc_a = create_process((uint32_t)proc_a_entry);
-  proc_b = create_process((uint32_t)proc_b_entry);
+  create_process(_binary_shell_bin_start, (size_t)_binary_shell_bin_size);
 
   yield();
   PANIC("switched to idle process");
